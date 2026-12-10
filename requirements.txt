@@ -1,6 +1,13 @@
 fastapi
+
 uvicorn
+
 httpx
+
 psycopg2-binary
+
 python-dotenv
+
 google-genai
+
+asyncpg
