@@ -1,5 +1,7 @@
 import os
 import re
+import json
+import asyncio
 import logging
 from typing import Optional
 
@@ -409,10 +411,42 @@ async def verify_whatsapp_webhook(
 @app.post("/webhook/whatsapp")
 async def receive_whatsapp_webhook(request: Request):
     try:
-        payload = await request.json()
-    except Exception:
+        raw_body = await request.body()
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        logger.error(f"Invalid WhatsApp webhook JSON: {exc}")
         return JSONResponse(content={"status": "invalid_json"}, status_code=400)
 
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
+            for msg in value.get("messages", []):
+                if msg.get("type") != "text":
+                    continue
+                message_id = msg.get("id", "")
+                sender_phone = msg.get("from", "")
+                user_text = (msg.get("text") or {}).get("body", "").strip()
+                if not sender_phone or not user_text:
+                    continue
+
+                if await is_duplicate_message(message_id):
+                    continue
+
+                session_id = f"wa_{normalize_phone(sender_phone)}"
+                asyncio.create_task(
+                    _process_and_reply_whatsapp(session_id, sender_phone, user_text)
+                )
+
+    return JSONResponse(content={"status": "ok"}, status_code=200)
+
+
+async def _process_and_reply_whatsapp(
+    session_id: str,
+    sender_phone: str,
+    user_text: str,
+) -> None:
+    try:
+        reply_text = await generate_whatsapp_reply(session_id, sender_phone, user_text)
+        await send_whatsapp_message(sender_phone, reply_text)
+    except Exception as exc:
+        logger.error(f"Error processing WhatsApp message from {sender_phone}: {exc}")
