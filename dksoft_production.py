@@ -28,7 +28,6 @@ WHATSAPP_VERIFY_TOKEN = os.getenv(
     "WHATSAPP_VERIFY_TOKEN", "dksoft_wa_2026"
 ).strip()
 
-# يدعم DATABASE_URL أو NEON_DATABASE_URL لتوافق إعدادات Neon
 DATABASE_URL = (
     os.getenv("DATABASE_URL") or os.getenv("NEON_DATABASE_URL") or ""
 ).strip()
@@ -74,9 +73,16 @@ async def startup_event():
                         id SERIAL PRIMARY KEY,
                         session_id TEXT NOT NULL,
                         role TEXT NOT NULL,
-                        content TEXT NOT NULL,
+                        content TEXT,
+                        message TEXT,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
+                """)
+                await conn.execute("""
+                    ALTER TABLE chat_history
+                        ADD COLUMN IF NOT EXISTS content TEXT,
+                        ADD COLUMN IF NOT EXISTS message TEXT,
+                        ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
                 """)
                 await conn.execute("""
                     CREATE TABLE IF NOT EXISTS leads (
@@ -130,7 +136,7 @@ def normalize_phone(phone: str) -> str:
 
 def is_valid_phone(phone: str) -> bool:
     normalized = normalize_phone(phone)
-    return len(normalized) >= 9 and len(normalized) <= 15
+    return 9 <= len(normalized) <= 15
 
 
 async def is_duplicate_message(message_id: str) -> bool:
@@ -202,7 +208,7 @@ async def get_recent_history(session_id: str, limit: int = 8) -> list[dict]:
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT role, content
+            SELECT role, COALESCE(content, message, '') AS body
             FROM chat_history
             WHERE session_id = $1
             ORDER BY id DESC
@@ -211,7 +217,11 @@ async def get_recent_history(session_id: str, limit: int = 8) -> list[dict]:
             session_id,
             limit,
         )
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    return [
+        {"role": r["role"], "content": r["body"]}
+        for r in reversed(rows)
+        if r["body"]
+    ]
 
 
 async def log_chat_message(session_id: str, role: str, content: str) -> None:
@@ -220,8 +230,8 @@ async def log_chat_message(session_id: str, role: str, content: str) -> None:
     async with db_pool.acquire() as conn:
         await conn.execute(
             """
-            INSERT INTO chat_history (session_id, role, content)
-            VALUES ($1, $2, $3)
+            INSERT INTO chat_history (session_id, role, content, message)
+            VALUES ($1, $2, $3, $3)
             """,
             session_id,
             role,
@@ -235,7 +245,10 @@ async def log_chat_message(session_id: str, role: str, content: str) -> None:
 async def send_whatsapp_message(to_phone: str, text: str) -> None:
     recipient = normalize_phone(to_phone)
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID or not recipient:
-        logger.warning("Missing WhatsApp credentials or recipient phone.")
+        logger.error(
+            f"Missing WhatsApp config: token_set={bool(WHATSAPP_TOKEN)}, "
+            f"phone_id_set={bool(WHATSAPP_PHONE_NUMBER_ID)}, recipient={recipient}"
+        )
         return
 
     url = f"https://graph.facebook.com/v21.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
@@ -259,6 +272,7 @@ async def send_whatsapp_message(to_phone: str, text: str) -> None:
         if resp.status_code >= 400:
             logger.error(f"WhatsApp API error {resp.status_code}: {resp.text}")
             resp.raise_for_status()
+        logger.info(f"WhatsApp reply sent successfully to {recipient}.")
 
 
 # =====================================================================
@@ -421,7 +435,9 @@ async def receive_whatsapp_webhook(request: Request):
         for change in entry.get("changes", []):
             value = change.get("value", {})
             for msg in value.get("messages", []):
-                if msg.get("type") != "text":
+                msg_type = msg.get("type")
+                if msg_type != "text":
+                    logger.info(f"Ignored non-text WhatsApp message type={msg_type}")
                     continue
                 message_id = msg.get("id", "")
                 sender_phone = msg.get("from", "")
@@ -430,8 +446,10 @@ async def receive_whatsapp_webhook(request: Request):
                     continue
 
                 if await is_duplicate_message(message_id):
+                    logger.info(f"Duplicate WhatsApp message ignored: {message_id}")
                     continue
 
+                logger.info(f"Queued WhatsApp message from={sender_phone} id={message_id}")
                 session_id = f"wa_{normalize_phone(sender_phone)}"
                 asyncio.create_task(
                     _process_and_reply_whatsapp(session_id, sender_phone, user_text)
